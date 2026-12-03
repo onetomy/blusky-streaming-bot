@@ -248,5 +248,10 @@
     "id": 1588626,
     "provider": "Netflix",
     "date": "2026-12-03"
+  },
+  {
+    "id": 1137888,
+    "provider": "Amazon Prime Video",
+    "date": "2026-12-03"
   }
 ]
