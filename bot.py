@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import re
 from datetime import datetime, timedelta, timezone
 import requests
@@ -13,14 +14,16 @@ STATE_FILE = "posted_movies.json"
 MAX_BSKY_CHARS = 300
 MAX_BLOB_BYTES = 950_000
 
-PROVIDER_IDS = {
-    8: "Netflix",
-    1899: "Max",
-    1773: "SkyShowtime",
-    119: "Amazon Prime Video",
-    337: "Disney Plus",
-    350: "Apple TV Plus",
-}
+PROVIDERS_ROTATION = [
+    (8, "Netflix"),
+    (1899, "Max"),
+    (1773, "SkyShowtime"),
+    (119, "Amazon Prime Video"),
+    (337, "Disney Plus"),
+    (350, "Apple TV Plus"),
+]
+
+PROVIDER_IDS = dict(PROVIDERS_ROTATION)
 
 ALLOWED_PROVIDERS = {
     "Netflix",
@@ -140,7 +143,6 @@ def get_streaming_providers(movie_id):
             seen.add(name)
             matched.append(name)
 
-    matched.sort(key=lambda p: 0 if p in APPLE_VARIANTS else 1)
     return matched
 
 
@@ -158,26 +160,38 @@ def get_movie_extras(movie_id):
     return cast, trailer_url
 
 
-def fetch_candidate_movie(posted_ids, history):
-    today = datetime.now(timezone.utc).date()
-    start_date = today - timedelta(days=30)
-    provider_ids_str = "|".join(str(pid) for pid in PROVIDER_IDS.keys())
+def ordered_providers_for_run(history):
+    names = [name for _, name in PROVIDERS_ROTATION]
+    if not history:
+        start_idx = random.randrange(len(PROVIDERS_ROTATION))
+        return PROVIDERS_ROTATION[start_idx:] + PROVIDERS_ROTATION[:start_idx]
 
-    candidates = []
-    for page in (1, 2):
-        res = tmdb_get(
-            "/discover/movie",
-            {
-                "watch_region": "RO",
-                "with_watch_providers": provider_ids_str,
-                "with_watch_monetization_types": "flatrate",
-                "primary_release_date.gte": start_date.strftime("%Y-%m-%d"),
-                "primary_release_date.lte": today.strftime("%Y-%m-%d"),
-                "sort_by": "popularity.desc",
-                "language": "ro-RO",
-                "page": page,
-            },
-        )
+    last_provider = history[-1].get("provider")
+    if last_provider in names:
+        next_idx = (names.index(last_provider) + 1) % len(PROVIDERS_ROTATION)
+        return PROVIDERS_ROTATION[next_idx:] + PROVIDERS_ROTATION[:next_idx]
+
+    return list(PROVIDERS_ROTATION)
+
+
+def search_provider_movies(provider_id, provider_name, posted_ids, days_back=90):
+    today = datetime.now(timezone.utc).date()
+    start_date = today - timedelta(days=days_back)
+
+    for page in (1, 2, 3):
+        params = {
+            "watch_region": "RO",
+            "with_watch_providers": str(provider_id),
+            "with_watch_monetization_types": "flatrate",
+            "sort_by": "popularity.desc",
+            "language": "ro-RO",
+            "page": page,
+        }
+        if days_back is not None:
+            params["primary_release_date.gte"] = start_date.strftime("%Y-%m-%d")
+            params["primary_release_date.lte"] = today.strftime("%Y-%m-%d")
+
+        res = tmdb_get("/discover/movie", params)
         results = res.get("results", [])
         if not results:
             break
@@ -188,19 +202,30 @@ def fetch_candidate_movie(posted_ids, history):
                 continue
             providers = get_streaming_providers(m_id)
             if providers:
-                if any(p in APPLE_VARIANTS for p in providers):
-                    return movie, providers
-                candidates.append((movie, providers))
+                ordered = [provider_name] + [p for p in providers if p != provider_name]
+                return movie, ordered
 
-    if not candidates:
-        return None, None
+    return None, None
 
-    last_provider = history[-1].get("provider") if history else None
-    for movie, providers in candidates:
-        if not last_provider or providers[0] != last_provider:
+
+def fetch_candidate_movie(posted_ids, history):
+    ordered_list = ordered_providers_for_run(history)
+
+    # Pasul 1: caută titluri din ultimele 90 de zile pe fiecare platformă în ordinea rotației
+    for pid, pname in ordered_list:
+        movie, providers = search_provider_movies(pid, pname, posted_ids, days_back=90)
+        if movie:
+            print(f"Selectat [{pname}] (ultimele 90 zile): {movie.get('title') or movie.get('original_title')}")
             return movie, providers
 
-    return candidates[0][0], candidates[0][1]
+    # Pasul 2 (fallback): caută orice titlu disponibil pe RO pe platformele din rotație, fără limită de dată
+    for pid, pname in ordered_list:
+        movie, providers = search_provider_movies(pid, pname, posted_ids, days_back=None)
+        if movie:
+            print(f"Selectat [{pname}] (catalog general RO): {movie.get('title') or movie.get('original_title')}")
+            return movie, providers
+
+    return None, None
 
 
 def download_bytes(url, timeout=15):
@@ -274,8 +299,13 @@ def build_post_builder(movie, providers, cast):
         tb.text(tail)
         return tb
 
+    def text_len(builder):
+        built = builder.build_text()
+        txt = getattr(built, "text", built)
+        return len(str(txt))
+
     tb = assemble("")
-    current_len = len(tb.build_text())
+    current_len = text_len(tb)
     budget = MAX_BSKY_CHARS - current_len - 1
 
     overview = ""
@@ -289,11 +319,10 @@ def build_post_builder(movie, providers, cast):
             overview = f"{cut}…"
 
     tb = assemble(overview)
-    if len(tb.build_text()) > MAX_BSKY_CHARS:
+    if text_len(tb) > MAX_BSKY_CHARS:
         tb = assemble("")
 
     return tb
-
 
 
 def post_to_bsky(movie, providers):
