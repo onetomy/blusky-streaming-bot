@@ -2,13 +2,13 @@ name: Bluesky Romania Streaming Bot
 
 on:
   schedule:
-    # Dimineața (aprox. 07:18, 08:33, 09:47 ora României)
+    # Dimineața (07:18, 08:33, 09:47 ora României - UTC+2 iarna)
     - cron: '18 5 * * *'
     - cron: '33 6 * * *'
     - cron: '47 7 * * *'
-    # Prânz (aprox. 14:22 ora României)
+    # Prânz (14:22 ora României)
     - cron: '22 12 * * *'
-    # Seara (aprox. 19:08, 20:12 ora României)
+    # Seara (19:08, 20:12 ora României)
     - cron: '8 17 * * *'
     - cron: '12 18 * * *'
 
