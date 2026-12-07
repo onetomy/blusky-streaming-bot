@@ -16,7 +16,7 @@ MAX_BLOB_BYTES = 950_000
 
 PROVIDERS_ROTATION = [
     (8, "Netflix"),
-    (1899, "Max"),
+    (1899, "HBO"),
     (1773, "SkyShowtime"),
     (119, "Amazon Prime Video"),
     (337, "Disney Plus"),
@@ -27,7 +27,7 @@ PROVIDER_IDS = dict(PROVIDERS_ROTATION)
 
 ALLOWED_PROVIDERS = {
     "Netflix",
-    "Max",
+    "HBO",
     "HBO Max",
     "SkyShowtime",
     "Amazon Prime Video",
