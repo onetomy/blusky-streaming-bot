@@ -276,7 +276,7 @@ def build_post_builder(movie, providers, cast):
     tmdb_url = f"https://www.themoviedb.org/movie/{movie['id']}"
 
     provider_tag = clean_hashtag(main_provider)
-    tags = [t for t in ["#FilmeNoi", "#StreamingRomania", "#Cinema", provider_tag] if t]
+    tags = [t for t in ["#Premiere", "#Streaming", "#Romania", provider_tag] if t]
     hashtags_line = " ".join(tags)
 
     header = f"{main_provider} : Premieră Streaming România\n\n"
