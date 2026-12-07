@@ -275,8 +275,8 @@ def build_post_builder(movie, providers, cast):
         return tb
 
     tb = assemble("")
-    current_len = len(tb.build_text().text)
-    budget = MAX_BSKY_CHARS - current_len - 1  # -1 pentru '\n' după overview
+    current_len = len(tb.build_text())
+    budget = MAX_BSKY_CHARS - current_len - 1
 
     overview = ""
     if raw_overview and budget > 25:
@@ -289,11 +289,11 @@ def build_post_builder(movie, providers, cast):
             overview = f"{cut}…"
 
     tb = assemble(overview)
-    # Siguranță finală: dacă depășește 300 caractere, scoatem descrierea
-    if len(tb.build_text().text) > MAX_BSKY_CHARS:
+    if len(tb.build_text()) > MAX_BSKY_CHARS:
         tb = assemble("")
 
     return tb
+
 
 
 def post_to_bsky(movie, providers):
