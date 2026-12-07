@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 from atproto import Client, client_utils
 
@@ -10,6 +10,8 @@ BSKY_HANDLE = os.environ.get("BSKY_HANDLE")
 BSKY_APP_PASSWORD = os.environ.get("BSKY_APP_PASSWORD")
 
 STATE_FILE = "posted_movies.json"
+MAX_BSKY_CHARS = 300
+MAX_BLOB_BYTES = 950_000
 
 PROVIDER_IDS = {
     8: "Netflix",
@@ -80,6 +82,20 @@ COUNTRIES_MAP = {
 }
 
 
+def validate_env():
+    missing = [
+        name
+        for name, val in [
+            ("TMDB_API_KEY", TMDB_API_KEY),
+            ("BSKY_HANDLE", BSKY_HANDLE),
+            ("BSKY_APP_PASSWORD", BSKY_APP_PASSWORD),
+        ]
+        if not val
+    ]
+    if missing:
+        raise RuntimeError(f"Lipsesc variabilele de mediu: {', '.join(missing)}")
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -99,43 +115,43 @@ def load_state():
 
 def save_state(history):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-200:], f, indent=2)
+        json.dump(history[-200:], f, indent=2, ensure_ascii=False)
+
+
+def tmdb_get(path, params=None):
+    q = {"api_key": TMDB_API_KEY}
+    if params:
+        q.update(params)
+    resp = requests.get(f"https://api.themoviedb.org/3{path}", params=q, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def get_streaming_providers(movie_id):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}/watch/providers"
-    params = {"api_key": TMDB_API_KEY}
-    res = requests.get(url, params=params, timeout=15).json()
-
+    res = tmdb_get(f"/movie/{movie_id}/watch/providers")
     ro_providers = res.get("results", {}).get("RO", {})
     flatrate = ro_providers.get("flatrate", [])
 
-    matched = [
-        p["provider_name"]
-        for p in flatrate
-        if p.get("provider_name") in ALLOWED_PROVIDERS
-    ]
+    matched = []
+    seen = set()
+    for p in flatrate:
+        name = p.get("provider_name")
+        if name in ALLOWED_PROVIDERS and name not in seen:
+            seen.add(name)
+            matched.append(name)
 
     matched.sort(key=lambda p: 0 if p in APPLE_VARIANTS else 1)
     return matched
 
 
 def get_movie_extras(movie_id):
-    headers_params = {"api_key": TMDB_API_KEY}
+    cast_res = tmdb_get(f"/movie/{movie_id}/credits")
+    cast = [actor["name"] for actor in cast_res.get("cast", [])[:3] if actor.get("name")]
 
-    cast_url = f"https://api.themoviedb.org/3/movie/{movie_id}/credits"
-    cast_res = requests.get(cast_url, params=headers_params, timeout=15).json()
-    cast = [actor["name"] for actor in cast_res.get("cast", [])[:3]]
-
-    videos_url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos"
-    videos_res = requests.get(videos_url, params=headers_params, timeout=15).json()
+    videos_res = tmdb_get(f"/movie/{movie_id}/videos")
     trailer_url = None
-
     for v in videos_res.get("results", []):
-        if v.get("site") == "YouTube" and v.get("type") in [
-            "Trailer",
-            "Teaser",
-        ]:
+        if v.get("site") == "YouTube" and v.get("type") in ["Trailer", "Teaser"] and v.get("key"):
             trailer_url = f"https://www.youtube.com/watch?v={v.get('key')}"
             break
 
@@ -143,31 +159,33 @@ def get_movie_extras(movie_id):
 
 
 def fetch_candidate_movie(posted_ids, history):
-    today = datetime.utcnow().date()
-    # Fereastră de 10 zile pentru premiere recente
-    start_date = today - timedelta(days=10)
-
+    today = datetime.now(timezone.utc).date()
+    start_date = today - timedelta(days=30)
     provider_ids_str = "|".join(str(pid) for pid in PROVIDER_IDS.keys())
 
-    url = "https://api.themoviedb.org/3/discover/movie"
-    params = {
-        "api_key": TMDB_API_KEY,
-        "watch_region": "RO",
-        "with_watch_providers": provider_ids_str,
-        "with_watch_monetization_types": "flatrate",
-        "primary_release_date.gte": start_date.strftime("%Y-%m-%d"),
-        "primary_release_date.lte": today.strftime("%Y-%m-%d"),
-        "sort_by": "primary_release_date.desc",
-        "language": "ro-RO",
-    }
-
-    res = requests.get(url, params=params, timeout=15).json()
-    results = res.get("results", [])
-
     candidates = []
-    for movie in results:
-        m_id = movie["id"]
-        if m_id not in posted_ids:
+    for page in (1, 2):
+        res = tmdb_get(
+            "/discover/movie",
+            {
+                "watch_region": "RO",
+                "with_watch_providers": provider_ids_str,
+                "with_watch_monetization_types": "flatrate",
+                "primary_release_date.gte": start_date.strftime("%Y-%m-%d"),
+                "primary_release_date.lte": today.strftime("%Y-%m-%d"),
+                "sort_by": "popularity.desc",
+                "language": "ro-RO",
+                "page": page,
+            },
+        )
+        results = res.get("results", [])
+        if not results:
+            break
+
+        for movie in results:
+            m_id = movie.get("id")
+            if not m_id or m_id in posted_ids:
+                continue
             providers = get_streaming_providers(m_id)
             if providers:
                 if any(p in APPLE_VARIANTS for p in providers):
@@ -178,54 +196,48 @@ def fetch_candidate_movie(posted_ids, history):
         return None, None
 
     last_provider = history[-1].get("provider") if history else None
-
     for movie, providers in candidates:
-        main_p = providers[0]
-        if not last_provider or main_p != last_provider:
+        if not last_provider or providers[0] != last_provider:
             return movie, providers
 
     return candidates[0][0], candidates[0][1]
 
 
+def download_bytes(url, timeout=15):
+    try:
+        resp = requests.get(url, timeout=timeout)
+        if resp.status_code == 200 and 0 < len(resp.content) <= MAX_BLOB_BYTES:
+            return resp.content
+    except Exception:
+        pass
+    return None
+
+
 def download_poster(poster_path):
     if not poster_path:
         return None
-    url = f"https://image.tmdb.org/t/p/w500{poster_path}"
-    try:
-        resp = requests.get(url, timeout=15)
-        if resp.status_code == 200:
-            return resp.content
-    except Exception:
-        pass
-    return None
+    return download_bytes(f"https://image.tmdb.org/t/p/w500{poster_path}", timeout=15)
 
 
 def download_youtube_thumb(youtube_url):
-    """Extrage ID-ul video-ului de YouTube și descarcă miniatura color."""
-    match = re.search(r"v=([a-zA-Z0-9_-]+)", youtube_url)
+    match = re.search(r"[?&]v=([a-zA-Z0-9_-]+)", youtube_url)
     if not match:
         return None
     video_id = match.group(1)
-    thumb_url = f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
-    try:
-        resp = requests.get(thumb_url, timeout=10)
-        if resp.status_code == 200:
-            return resp.content
-    except Exception:
-        pass
-    return None
+    return download_bytes(f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg", timeout=10)
 
 
 def clean_hashtag(text):
-    return "#" + re.sub(r"[^a-zA-Z0-9]", "", text)
+    cleaned = re.sub(r"[^a-zA-Z0-9]", "", text)
+    return f"#{cleaned}" if cleaned else ""
 
 
-def post_to_bsky(movie, providers):
-    title = movie.get("title") or movie.get("original_title")
+def build_post_builder(movie, providers, cast):
+    title = movie.get("title") or movie.get("original_title") or "Titlu indisponibil"
     main_provider = providers[0]
 
     release_date = movie.get("release_date", "")
-    year = f" ({release_date[:4]})" if release_date else ""
+    year = f" ({release_date[:4]})" if len(release_date) >= 4 else ""
 
     origin_countries = movie.get("origin_country", [])
     raw_country = origin_countries[0] if origin_countries else "US"
@@ -235,67 +247,71 @@ def post_to_bsky(movie, providers):
     genres = [GENRES_MAP.get(gid) for gid in genre_ids if gid in GENRES_MAP]
     genres_str = ", ".join(genres[:2]) if genres else "Film"
 
-    genre_country_line = f"{genres_str} , {country_name}"
-
-    cast, trailer_url = get_movie_extras(movie["id"])
     cast_str = ", ".join(cast) if cast else ""
-
     tmdb_url = f"https://www.themoviedb.org/movie/{movie['id']}"
 
     provider_tag = clean_hashtag(main_provider)
-    hashtags = f"#FilmeNoi #StreamingRomania #Cinema {provider_tag}"
+    tags = [t for t in ["#FilmeNoi", "#StreamingRomania", "#Cinema", provider_tag] if t]
+    hashtags_line = " ".join(tags)
 
     header = f"{main_provider} : Premieră Streaming România\n\n"
-    movie_info = f"{title}{year}\n{genre_country_line}\n"
+    movie_info = f"{title}{year}\n{genres_str}, {country_name}\n"
     cast_line = f"Cu: {cast_str}\n\n" if cast_str else "\n"
+    link_label = "Detalii"
+    tail = f"\n{hashtags_line}"
 
-    fixed_len = (
-        len(header)
-        + len(movie_info)
-        + len(cast_line)
-        + len("Detalii\n")
-        + len(hashtags)
-    )
-    available_overview_len = max(0, 300 - fixed_len - 10)
+    raw_overview = " ".join((movie.get("overview") or "").split())
 
-    raw_overview = (movie.get("overview") or "").strip().replace("\n", " ")
-    if (
-        len(raw_overview) > available_overview_len
-        and available_overview_len > 20
-    ):
-        overview = (
-            raw_overview[: available_overview_len - 3].rsplit(" ", 1)[0]
-            + "...\n"
-        )
-    elif available_overview_len > 20 and raw_overview:
-        overview = raw_overview + "\n"
-    else:
-        overview = ""
+    def assemble(overview_text):
+        tb = client_utils.TextBuilder()
+        tb.text(header)
+        tb.text(movie_info)
+        if overview_text:
+            tb.text(f"{overview_text}\n")
+        if cast_str:
+            tb.text(cast_line)
+        tb.link(link_label, tmdb_url)
+        tb.text(tail)
+        return tb
 
-    tb = client_utils.TextBuilder()
-    tb.text(header)
-    tb.text(movie_info)
-    if overview:
-        tb.text(overview)
-    if cast_str:
-        tb.text(cast_line)
+    tb = assemble("")
+    current_len = len(tb.build_text().text)
+    budget = MAX_BSKY_CHARS - current_len - 1  # -1 pentru '\n' după overview
 
-    tb.link("Detalii", tmdb_url)
-    tb.text(f"\n{hashtags}")
+    overview = ""
+    if raw_overview and budget > 25:
+        if len(raw_overview) <= budget:
+            overview = raw_overview
+        else:
+            cut = raw_overview[: budget - 1]
+            if " " in cut:
+                cut = cut.rsplit(" ", 1)[0]
+            overview = f"{cut}…"
+
+    tb = assemble(overview)
+    # Siguranță finală: dacă depășește 300 caractere, scoatem descrierea
+    if len(tb.build_text().text) > MAX_BSKY_CHARS:
+        tb = assemble("")
+
+    return tb
+
+
+def post_to_bsky(movie, providers):
+    title = movie.get("title") or movie.get("original_title") or "Film"
+    main_provider = providers[0]
+    cast, trailer_url = get_movie_extras(movie["id"])
+    tb = build_post_builder(movie, providers, cast)
 
     client = Client()
     client.login(BSKY_HANDLE, BSKY_APP_PASSWORD)
 
     if trailer_url:
-        # Obținem imaginea YouTube sau posterul ca imagine de fundal pe cardul video
         thumb_bytes = download_youtube_thumb(trailer_url) or download_poster(movie.get("poster_path"))
-        
         external_data = {
             "uri": trailer_url,
             "title": f"{title} - Trailer Oficial",
             "description": f"Trailer oficial pentru {title}",
         }
-
         if thumb_bytes:
             thumb_upload = client.upload_blob(thumb_bytes)
             external_data["thumb"] = thumb_upload.blob
@@ -308,7 +324,7 @@ def post_to_bsky(movie, providers):
             },
             langs=["ro"],
         )
-        print(f"Postat cu player video și imagine: {title} ({main_provider})")
+        print(f"Postat cu card video: {title} ({main_provider})")
     else:
         poster_bytes = download_poster(movie.get("poster_path"))
         if poster_bytes:
@@ -326,12 +342,14 @@ def post_to_bsky(movie, providers):
                 },
                 langs=["ro"],
             )
+            print(f"Postat cu poster: {title} ({main_provider})")
         else:
             client.send_post(text=tb, langs=["ro"])
-        print(f"Postat cu poster: {title} ({main_provider})")
+            print(f"Postat doar text: {title} ({main_provider})")
 
 
 def main():
+    validate_env()
     posted_ids, history = load_state()
     movie, providers = fetch_candidate_movie(posted_ids, history)
 
@@ -344,7 +362,7 @@ def main():
     history.append({
         "id": movie["id"],
         "provider": providers[0],
-        "date": datetime.utcnow().strftime("%Y-%m-%d"),
+        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     })
     save_state(history)
 
