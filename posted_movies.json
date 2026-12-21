@@ -443,5 +443,10 @@
     "id": 1862389,
     "provider": "Disney Plus",
     "date": "2026-12-21"
+  },
+  {
+    "id": 1375156,
+    "provider": "Netflix",
+    "date": "2026-12-21"
   }
 ]
